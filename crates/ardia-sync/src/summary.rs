@@ -240,6 +240,7 @@ pub(super) fn oversized_by_kind(doc: &SyncDoc, scopes: &Scopes) -> BTreeMap<&'st
                 (Some("pin" | "pinn"), _) => "pinned item",
                 (Some("send"), _) => "sent tab",
                 (Some("dev"), _) => "device",
+                (Some("extset"), _) => "extension setting",
                 (Some("ext"), _) => "extension",
                 (Some("pw" | "pws"), _) => "password",
                 _ => "item",

@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use ardia_state::sync_engine::{Clock, IndexMap, IndexSet, canonical};
 use ardia_state::{BookmarkId, BrowserState, BrowserStore, ProfileId};
 use base64::Engine;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::adapters::data_engine::fake::FakeEngine;
 use super::adapters::data_engine::{EngineHook, HOOK};
@@ -55,7 +55,7 @@ fn reset_monotonic() {
 fn advance_monotonic(ms: f64) {
     TEST_MONOTONIC_MS.with(|clock| clock.set(clock.get() + ms));
 }
-const ALL_SYNC_TYPES: [&str; 7] = [
+const ALL_SYNC_TYPES: [&str; 8] = [
     "settings",
     "pinned",
     "bookmarks",
@@ -63,6 +63,7 @@ const ALL_SYNC_TYPES: [&str; 7] = [
     "tabs",
     "passwords",
     "extensions",
+    "extensionSettings",
 ];
 
 #[derive(Default)]
@@ -73,6 +74,10 @@ pub(super) struct EngineData {
     pub(super) logins: Vec<(String, String, String)>,
     partial_origins: HashSet<String>,
     fail_extension_ids: HashSet<String>,
+    extension_settings: BTreeMap<String, Map<String, Value>>,
+    extension_installed: BTreeMap<String, String>,
+    extension_setting_writes: Vec<Value>,
+    fail_extension_setting_writes: HashSet<String>,
 }
 
 pub(super) struct Node {
@@ -157,6 +162,52 @@ fn wire_fake_engine(fake: &Arc<FakeEngine>, data: Arc<Mutex<EngineData>>) {
                 "queued": [],
                 "intents": [],
             })),
+            "ac_extension_settings_read" => {
+                let id = args.get("id").and_then(Value::as_str)?;
+                if !data.extensions.iter().any(|e| e["id"] == id) {
+                    return Some(json!({ "state": "absent" }));
+                }
+                let values = data.extension_settings.get(id).cloned().unwrap_or_default();
+                let mut reply = json!({ "state": "ok", "values": values });
+                if let Some(installed) = data.extension_installed.get(id) {
+                    reply["installed"] = json!(installed);
+                }
+                Some(reply)
+            }
+            "ac_extension_settings_write" => {
+                let id = args.get("id").and_then(Value::as_str)?;
+                if data.fail_extension_setting_writes.contains(id) {
+                    return None;
+                }
+                if !data.extensions.iter().any(|e| e["id"] == id) {
+                    return Some(json!({ "state": "absent" }));
+                }
+                let set = args
+                    .get("set")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let remove: Vec<String> = args
+                    .get("remove")
+                    .and_then(Value::as_array)
+                    .map(|l| {
+                        l.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if set.len() + remove.len() > 512 {
+                    return Some(json!({ "state": "failed" }));
+                }
+                data.extension_setting_writes.push(args.clone());
+                let entry = data.extension_settings.entry(id.to_owned()).or_default();
+                for k in &remove {
+                    entry.remove(k);
+                }
+                entry.extend(set);
+                Some(json!({ "state": "ok" }))
+            }
             "ac_extensions_sync_apply" => {
                 let id = args.get("id").and_then(Value::as_str)?;
                 if data.fail_extension_ids.contains(id) {
@@ -376,6 +427,7 @@ fn ext_entry(id: &str) -> Value {
         "version": "1.0.0",
         "approved": true,
         "userDisabled": false,
+        "enabled": true,
         "incognito": false,
         "pinned": true,
     })
@@ -442,6 +494,17 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
     let default = ProfileId::default_profile();
     let settled_ext = ext_id(10);
     a.data.lock().extensions.push(ext_entry(&settled_ext));
+    {
+        let mut data_a = a.data.lock();
+        data_a.extensions.push(ext_entry(&ext_id(9)));
+        data_a
+            .extension_installed
+            .insert(ext_id(9), "1000".to_owned());
+        data_a.extension_settings.insert(
+            ext_id(9),
+            json!({ "theme": "dark" }).as_object().cloned().unwrap(),
+        );
+    }
     a.engine.run_cycle_now(false, true);
     b.engine.run_cycle_now(false, true);
     let scope_name = profile_scope_of(&b.engine);
@@ -456,11 +519,20 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
         data_b.extensions.clear();
         data_b.installing_extensions.clear();
         data_b.extension_applies.clear();
+        data_b.extension_settings.clear();
+        data_b.extension_installed.clear();
     }
 
     b.fake.closed.lock().push(default.clone());
     b.fake.calls.lock().clear();
 
+    a.data.lock().extension_settings.insert(
+        ext_id(9),
+        json!({ "theme": "dark", "font": "serif" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
     seed_remote_engine_data(&a, 100, 25, 5, 5);
     a.engine.run_cycle_now(false, true);
 
@@ -483,7 +555,7 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
             .applying
             .iter()
             .flatten()
-            .filter(|batch| matches!(batch.p.as_str(), "h:" | "bm:" | "ext:" | "pws:"))
+            .filter(|batch| matches!(batch.p.as_str(), "h:" | "bm:" | "ext:" | "extset:" | "pws:"))
             .filter(|batch| batch.ok.is_none())
             .map(|batch| batch.p.as_str())
             .collect();
@@ -503,7 +575,7 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
 
     let head = head_of(&b.engine);
     let waiting = &head.scopes[&scope_name].unapplied;
-    for prefix in ["h:", "bm:", "ext:", "pws:"] {
+    for prefix in ["h:", "bm:", "ext:", "extset:", "pws:"] {
         assert!(
             waiting.iter().any(|k| k.starts_with(prefix)),
             "expected pending {prefix} keys while profile is closed: {waiting:?}"
@@ -540,12 +612,13 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
             "waiting extension {i} must install once profile opens"
         );
     }
-    assert_eq!(b.data.lock().extension_applies.len(), 6);
+    assert!(applied_ext_ids.contains(&ext_id(9)));
+    assert_eq!(b.data.lock().extension_applies.len(), 7);
     assert_eq!(b.data.lock().logins.len(), 5);
 
     let after_open = head_of(&b.engine);
     let left = &after_open.scopes[&scope_name].unapplied;
-    for prefix in ["h:", "bm:", "ext:", "pws:"] {
+    for prefix in ["h:", "bm:", "ext:", "extset:", "pws:"] {
         assert!(
             !left.iter().any(|k| k.starts_with(prefix)),
             "expected {prefix} keys to clear once opened: {left:?}"
@@ -575,6 +648,74 @@ fn closed_profile_waits_untried_with_o1_growth_then_applies_once_on_open() {
         "completed batches should retire once NATIVE_SAVE_MS elapses"
     );
     assert!(after_retire.snapshot_bytes < before_retire.snapshot_bytes);
+}
+
+#[test]
+fn extension_settings_steady_state_publishes_and_writes_nothing() {
+    reset_monotonic();
+    let folder = tempfile::tempdir().unwrap();
+    let a = node("ExtSet A");
+    let b = node("ExtSet B");
+    pair(&a, &b, folder.path());
+
+    let id = ext_id(0);
+    {
+        let mut data_a = a.data.lock();
+        data_a.extensions.push(ext_entry(&id));
+        data_a
+            .extension_installed
+            .insert(id.clone(), "1000".to_owned());
+        data_a.extension_settings.insert(
+            id.clone(),
+            json!({ "theme": "dark", "font": "serif" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    }
+    {
+        let mut data_b = b.data.lock();
+        data_b.extensions.push(ext_entry(&id));
+        data_b
+            .extension_installed
+            .insert(id.clone(), "2000".to_owned());
+    }
+    for _ in 0..3 {
+        a.engine.run_cycle_now(false, false);
+        b.engine.run_cycle_now(false, false);
+    }
+    assert_eq!(
+        b.data.lock().extension_settings.get(&id).cloned(),
+        Some(
+            json!({ "theme": "dark", "font": "serif" })
+                .as_object()
+                .cloned()
+                .unwrap()
+        )
+    );
+    let writes_a = a.data.lock().extension_setting_writes.len();
+    let writes_b = b.data.lock().extension_setting_writes.len();
+    assert_eq!(writes_a, 0);
+    assert_eq!(writes_b, 1);
+
+    let mut steady_a = Vec::new();
+    let mut steady_b = Vec::new();
+    for cycle in 1..=CYCLES {
+        a.engine.run_cycle_now(false, false);
+        b.engine.run_cycle_now(false, false);
+        let sa = sample_of(cycle, &a.engine, Some(folder.path()));
+        let sb = sample_of(cycle, &b.engine, Some(folder.path()));
+        assert_eq!(sa.outbox_ops, 0, "cycle {cycle}: Mac A published: {sa:?}");
+        assert_eq!(sb.outbox_ops, 0, "cycle {cycle}: Mac B published: {sb:?}");
+        assert_eq!(sa.unapplied_keys, 0, "cycle {cycle}: Mac A: {sa:?}");
+        assert_eq!(sb.unapplied_keys, 0, "cycle {cycle}: Mac B: {sb:?}");
+        steady_a.push(sa);
+        steady_b.push(sb);
+    }
+    invariants::check_growth_bound(&steady_a, &GrowthLimits::strict_settled(2, 0)).unwrap();
+    invariants::check_growth_bound(&steady_b, &GrowthLimits::strict_settled(2, 0)).unwrap();
+    assert_eq!(a.data.lock().extension_setting_writes.len(), writes_a);
+    assert_eq!(b.data.lock().extension_setting_writes.len(), writes_b);
 }
 
 #[test]
@@ -1678,6 +1819,7 @@ fn all_registered_sync_engine_adapters_are_enumerated_and_stay_o1() {
         "send:",
         "pws:",
         "ext:",
+        "extset:",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1700,6 +1842,7 @@ fn all_registered_sync_engine_adapters_are_enumerated_and_stay_o1() {
         BTreeSet::from([
             "bm:".to_owned(),
             "ext:".to_owned(),
+            "extset:".to_owned(),
             "h:".to_owned(),
             "pws:".to_owned(),
         ]),
@@ -1832,6 +1975,7 @@ fn all_registered_sync_engine_adapters_are_enumerated_and_stay_o1() {
             extension_key(&ext_id(15)),
             json!({ "on": true, "inc": false, "pin": false }),
         ),
+        (format!("extset:{}:k", ext_id(15)), json!({ "v": "x" })),
     ];
 
     let longest_prefix = |prefixes: &BTreeSet<String>, key: &str| -> Option<String> {

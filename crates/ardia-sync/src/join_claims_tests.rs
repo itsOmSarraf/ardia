@@ -211,6 +211,7 @@ fn every_profile_adapter_keyed_by_this_computers_ids_waits_until_the_scope_joins
         HISTORY,
         ardia_sync_protocol::logins::PASSWORD_PREFIX,
         EXTENSION,
+        "extset:",
         DEVICE_TABS,
         SEND,
     ];

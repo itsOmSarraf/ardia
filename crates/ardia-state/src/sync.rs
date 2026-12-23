@@ -8,15 +8,20 @@ use zeroize::Zeroizing;
 
 pub const DOCUMENT: &str = "sync.json";
 pub const DOCUMENT_VERSION: u64 = 1;
-pub const DATA_TYPES: [&str; 7] = [
+pub const DATA_TYPES: [&str; 8] = [
     "bookmarks",
     "history",
     "tabs",
     "pinned",
     "passwords",
     "extensions",
+    "extensionSettings",
     "settings",
 ];
+
+fn type_default_on(data_type: &str) -> bool {
+    data_type != "extensionSettings"
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +65,10 @@ impl Default for SyncDoc {
             folder: None,
             device_id: None,
             clock: None,
-            types: DATA_TYPES.iter().map(|t| ((*t).to_owned(), true)).collect(),
+            types: DATA_TYPES
+                .iter()
+                .map(|t| ((*t).to_owned(), type_default_on(t)))
+                .collect(),
             profiles: IndexMap::new(),
             last_synced_at: None,
             setup_at: None,
@@ -75,7 +83,7 @@ impl SyncDoc {
         let mut doc: SyncDoc = SyncDoc::deserialize(value).unwrap_or_default();
         doc.extra.shift_remove("v");
         for t in DATA_TYPES {
-            doc.types.entry(t.to_owned()).or_insert(true);
+            doc.types.entry(t.to_owned()).or_insert(type_default_on(t));
         }
         doc
     }
@@ -215,6 +223,28 @@ mod tests {
         assert_eq!(out["seqs"], json!({"app": 4}));
         assert_eq!(out["profiles"]["default"]["themeAdopting"], json!(true));
         assert!(SyncDoc::from_value(&json!("garbage")).types.len() == DATA_TYPES.len());
+    }
+
+    #[test]
+    fn extension_settings_are_off_by_default_in_new_and_existing_documents() {
+        let fresh = SyncDoc {
+            enabled: true,
+            ..SyncDoc::default()
+        };
+        assert!(!fresh.syncs("extensionSettings"));
+        assert!(fresh.syncs("extensions") && fresh.syncs("settings") && fresh.syncs("bookmarks"));
+        let existing = SyncDoc::from_value(&json!({"v": 1, "enabled": true,
+            "types": {"bookmarks": true, "history": true, "tabs": true, "pinned": true, "passwords": true, "extensions": true, "settings": true}}));
+        assert!(!existing.syncs("extensionSettings"));
+        assert!(existing.syncs("extensions") && existing.syncs("settings"));
+        let legacy = SyncDoc::from_legacy_value(&json!({"enabled": true,
+            "types": {"bookmarks": true, "extensions": true}}));
+        assert!(!legacy.syncs("extensionSettings"));
+        assert!(legacy.syncs("extensions") && legacy.syncs("settings"));
+        let on = SyncDoc::from_value(
+            &json!({"v": 1, "enabled": true, "types": {"extensionSettings": true}}),
+        );
+        assert!(on.syncs("extensionSettings"));
     }
 
     #[test]

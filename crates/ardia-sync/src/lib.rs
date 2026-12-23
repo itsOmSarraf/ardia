@@ -1893,6 +1893,14 @@ impl SyncEngine {
                     .map(|s| s.visible(adapters::extensions::EXTENSION))
                     .unwrap_or_default();
                 adapters::extensions::reconcile(&cx, &profile, &visible);
+                if cx.type_synced("extensionSettings", &profile) {
+                    let settings = inner
+                        .scopes
+                        .get(&scope)
+                        .map(|s| s.visible(adapters::extension_settings::EXTENSION_SETTINGS))
+                        .unwrap_or_default();
+                    adapters::extension_settings::reconcile(&cx, &profile, &settings);
+                }
                 view.refresh();
             }
             if retire {

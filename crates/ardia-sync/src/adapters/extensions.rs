@@ -79,6 +79,7 @@ pub struct LocalExtension {
     pub approved: bool,
     pub fingerprint: Option<String>,
     pub user_disabled: bool,
+    pub enabled: bool,
     pub incognito: bool,
     pub pinned: bool,
 }
@@ -122,6 +123,10 @@ pub fn local_extensions(reply: &Value) -> Option<LocalExtensions> {
         .map(|list| {
             list.iter()
                 .filter_map(|e| {
+                    let user_disabled = e
+                        .get("userDisabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     Some(LocalExtension {
                         id: e.get("id")?.as_str()?.to_owned(),
                         syncable: e.get("syncable").and_then(Value::as_bool).unwrap_or(false),
@@ -131,10 +136,11 @@ pub fn local_extensions(reply: &Value) -> Option<LocalExtensions> {
                             .get("fingerprint")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        user_disabled: e
-                            .get("userDisabled")
+                        user_disabled,
+                        enabled: e
+                            .get("enabled")
                             .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                            .unwrap_or(!user_disabled),
                         incognito: e.get("incognito").and_then(Value::as_bool).unwrap_or(false),
                         pinned: e.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                     })
@@ -625,7 +631,7 @@ pub fn adapter(cx: &CycleContext, profile: &ProfileId) -> Vec<Box<dyn Adapter>> 
 }
 
 impl ExtensionsAdapter {
-    fn new(cx: &CycleContext, profile: &ProfileId) -> Self {
+    pub(super) fn new(cx: &CycleContext, profile: &ProfileId) -> Self {
         let engine_profile = cx.host.state().engine_profile(profile);
         ExtensionsAdapter {
             cx: cx.clone(),
@@ -675,7 +681,7 @@ impl ExtensionsAdapter {
         f(self.cx.memory.lock().slot::<Memory>(&self.slot))
     }
 
-    fn read(&self) -> Option<LocalExtensions> {
+    pub(super) fn read(&self) -> Option<LocalExtensions> {
         let reply = data_engine::call(
             &self.cx,
             &self.profile,

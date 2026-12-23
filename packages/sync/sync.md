@@ -517,6 +517,7 @@ Profiles).
 | `pord:g:<group key>` | profile | `{ a }`: the pin key of the row a top-level pinned group follows in the pinned section, or `null` above every row | Since 0.2.40 rows and pinned groups share one order. The `pin:` records keep the older shape and order (tiles, then rows, then groups, each in the user's order), so Macs on older versions, which sort rows ahead of groups, find nothing to correct and never publish their sorted order back; the interleaving lives only in these records, which they don't read, own or tombstone (no key of theirs starts with `pord`). Applying sorts rows and groups by `pin:` and then puts each group after its row, so an older Mac's reorder among rows or among groups still comes through and the groups follow their rows; a group with no record, or whose row is gone, goes after the last row. Published from the profile's frontmost window, or from its parked pins when no window shows it, and applied to both. A record whose group hasn't arrived yet is kept, and so is one whose row isn't a row here yet: it is never republished while it waits, with no deadline and nothing read from the local clock. The row counts as arrived only as a row (a tile that another Mac turned into a row waits for its `pinrow:` marker), and the wait ends early only on evidence, newer than the order record, that the row stopped being one: its `pin:t:` tombstone, a `pin:t:` record putting it in a group, or a `pinrow:` marker saying it's a tile. Any other change to the row (its title, its icon) and anything older than the order record leave the wait alone. Meanwhile every group whose record names a row this Mac doesn't have goes after the last row, in `pin:` order, so Macs holding the same records show the same order; a group with no record at all keeps the place `pin:` gives it. Only an explicit local choice replaces it: moving a pinned group or row on this Mac (a drag, Move Up/Down, a menu command, pinning or unpinning into a place) marks the groups whose place among the rows changed as chosen (`order:<group>` in `pinChoices`; rows added or removed, sync's own changes and the waiting fallback never do), and the next sync republishes their records with a fresh timestamp and clears the mark. A row deleted for good, whose tombstone was compacted away, leaves its record waiting until someone moves the group. Known and accepted: a Mac that was away past tombstone retention gets that deletion from a snapshot, which leaves no tombstone, so it can't tell the departed row from one still on its way and keeps the group waiting after the last row, so the group can sit in a different place there than on Macs that saw the tombstone, until someone moves it (skipped test in state/sync/adapters.test.mjs). Only the group's own `pin:g:` tombstone removes a record, never not finding it (tested against a pre-0.2.40 adapter, 0.2.38, out-of-order delivery and parked pins) |
 | `pw:<origin>\n<username>` | profile | `{ o, u, p }` | see below |
 | `ext:<id>` | profile | an extension: `{ on, inc, pin }`, or `{ removed: true }` once the user removes it (older `ext:v:<id>` approval records are ignored and no longer published) | Chrome Web Store extensions only; see below |
+| `extset:<id>:<key>` | profile | one `chrome.storage.sync` value of an extension, always wrapped as `{ v: <value> }` (a bare `null` is a tombstone, and `null` is a legal value) | Chrome Web Store extensions only, off by default (`extensionSettings`); see below |
 
 ### All open tabs
 
@@ -611,8 +612,7 @@ What Chrome Sync does for extensions, through our folder (`packages/sync/src/ext
   installed by the user from the store, not by default, policy or a component, not blocklisted, no other update
   URL), and not themes or apps. Unpacked extensions, Ardia Scripts and uBlock Origin (bundled) stay on their Mac. Per
   extension: on or off (the user's choice, Chrome's `DISABLE_USER_ACTION`), allowed in private windows, pinned to
-  the toolbar (Chrome's saved pin, not whether it shows now). Not synced: its data and settings (`storage.sync`
-  included), site access.
+  the toolbar (Chrome's saved pin, not whether it shows now). Not synced: site access.
 - **Installing.** A record for an extension this Mac lacks hands Chrome a sync install
   (`PendingExtensionManager::AddFromSync`, as `ExtensionSyncService` does) with `on: false` and `inc: false` and no
   synced permission grant, and first saves a `held` note in `sync-extensions.json` (if saving that note fails, the
@@ -636,8 +636,36 @@ What Chrome Sync does for extensions, through our folder (`packages/sync/src/ext
   doesn't publish an extension it holds a record for until it has applied that record.
 - **Older Macs** (0.2.38, the 0.2.39 nightlies) keep `ext:` records in their replica and snapshots without
   applying them. A build whose engine lacks `ac_extensions_sync_*` publishes and applies nothing for extensions.
+  The same goes for `extset:` records: no released adapter's prefix starts `extset:`, so older Macs and phones
+  keep them in their replica and snapshots untouched.
 - Settings › General › Sync › What Syncs › Extensions turns it off; a profile that shares another's data has its owner's
   extensions.
+
+#### Extension settings
+
+`chrome.storage.sync` values of synced extensions, through the engine's `ac_extension_settings_read` and
+`ac_extension_settings_write` (`engine/chromium/…/ardia/ac_extension_settings.cc`, `crates/ardia-sync/src/adapters/extension_settings.rs`).
+- **Off by default.** The `extensionSettings` type is off in new and existing `sync.json` files, and there is no
+  switch for it yet. It runs only when both `extensions` and `extensionSettings` are on for the profile. A build
+  whose engine lacks `ac_extension_settings_*` does nothing.
+- **What syncs.** One record per setting, `extset:<id>:<key>` (`<id>` is always 32 characters, so the key may hold
+  anything, `:` included), value `{ v: <value> }`. Only extensions Chrome would sync (`syncable`), and only when
+  Chrome allows it (`UserMayModifySettings` and the `storage` permission). A read that is absent, kept or failed
+  publishes and deletes nothing.
+- **Which Mac owns the settings.** A per-device file, `sync-extension-settings.json`, maps engine profile and
+  extension id to the `installed` time (ms) of the installation whose settings this Mac has adopted. A reinstall
+  changes that time, so the marker stops matching. An extension with no `installed` time never matches. If the file
+  can't be read or saved, nothing is published or deleted for the affected extensions.
+- **New Mac and reinstall.** When the marker doesn't match and live `extset:` records exist, this Mac publishes
+  nothing and adopts them after the cycle: it writes every visible value into the extension (never removing local
+  extras). It saves the marker only once the extension is enabled, because a synced extension arrives off and many
+  write their defaults when first turned on; until then it doesn't rewrite identical values. With no remote records,
+  an enabled extension publishes its values and saves the marker; a disabled one waits.
+- **Removing.** Uninstalling an extension on one Mac never deletes its settings on the others: a missing extension
+  publishes no tombstones. A key deleted on a Mac whose marker matches is a real deletion and propagates.
+- **Writing.** Changes are grouped per extension: one write sets visible keys and removes keys no longer visible,
+  split at 512 entries (the engine's limit). A key for an extension that is gone or kept is accepted without
+  writing. A failed write defers only that extension's keys; the others still apply, and the deferred keys retry.
 
 ### Passwords
 
