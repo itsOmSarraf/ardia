@@ -221,11 +221,50 @@ impl MarkerStore {
         if same && !self.needs_flush {
             return true;
         }
-        let prev = self
+        self.write_entry_with(fs, profile, id, Some(installed))
+    }
+
+    fn forget(&mut self, profile: &str, id: &str) -> bool {
+        self.forget_with(&crate::store::durable::RealFs, profile, id)
+    }
+
+    fn forget_with(
+        &mut self,
+        fs: &dyn crate::store::durable::Durable,
+        profile: &str,
+        id: &str,
+    ) -> bool {
+        if self.is_unreadable() {
+            return false;
+        }
+        let stored = self
             .profiles
-            .entry(profile.to_owned())
-            .or_default()
-            .insert(id.to_owned(), installed.to_owned());
+            .get(profile)
+            .is_some_and(|by_id| by_id.contains_key(id));
+        if !stored && !self.needs_flush {
+            return true;
+        }
+        self.write_entry_with(fs, profile, id, None)
+    }
+
+    fn write_entry_with(
+        &mut self,
+        fs: &dyn crate::store::durable::Durable,
+        profile: &str,
+        id: &str,
+        installed: Option<&str>,
+    ) -> bool {
+        let prev = match installed {
+            Some(installed) => self
+                .profiles
+                .entry(profile.to_owned())
+                .or_default()
+                .insert(id.to_owned(), installed.to_owned()),
+            None => self
+                .profiles
+                .get_mut(profile)
+                .and_then(|by_id| by_id.remove(id)),
+        };
         match self.save_outcome_with(fs, MAX_SETTINGS_FILE) {
             SaveOutcome::Saved => {
                 self.needs_flush = false;
@@ -355,6 +394,7 @@ impl Adapter for ExtensionSettingsAdapter {
         let mut normal = HashSet::new();
         let mut publish = HashSet::new();
         let mut published = HashSet::new();
+        let mut remote_live: Option<HashSet<String>> = None;
         let profile = self.engine_profile.clone();
         for e in &local.extensions {
             if !e.syncable || !is_valid_extension_id(&e.id) {
@@ -373,15 +413,23 @@ impl Adapter for ExtensionSettingsAdapter {
             if self.with_markers(|m| m.matches(&profile, &e.id, installed)) {
                 normal.insert(e.id.clone());
             } else {
-                let remote_live = cx.state().records.iter().any(|(key, record)| {
-                    !record.v.is_null() && parse_key(key).is_some_and(|(id, _)| id == e.id)
-                });
-                if remote_live || !e.enabled {
+                if !e.enabled {
                     continue;
                 }
                 let Some(installed) = installed else {
                     continue;
                 };
+                let live = remote_live.get_or_insert_with(|| {
+                    cx.state()
+                        .records
+                        .iter()
+                        .filter(|(_, record)| !record.v.is_null())
+                        .filter_map(|(key, _)| parse_key(key).map(|(id, _)| id.to_owned()))
+                        .collect()
+                });
+                if live.contains(&e.id) {
+                    continue;
+                }
                 if !self.with_markers(|m| m.adopt(&profile, &e.id, installed)) {
                     continue;
                 }
@@ -446,55 +494,67 @@ impl Adapter for ExtensionSettingsAdapter {
         };
         let mut ok = true;
         for (id, keys) in &groups {
-            if records.held() {
+            let defer = |keys: &[String]| {
                 for key in keys {
                     records.defer(key);
                 }
+            };
+            let land_without_writing = |keys: &[String]| -> bool {
+                if !self.with_markers(|m| m.forget(&self.engine_profile, id)) {
+                    for key in keys {
+                        records.defer(key);
+                    }
+                    return false;
+                }
+                for key in keys {
+                    records.landed(key);
+                }
+                true
+            };
+            if records.held() {
+                defer(keys);
                 ok = false;
                 continue;
             }
             if !local.extensions.iter().any(|x| x.id == *id && x.syncable) {
-                for key in keys {
-                    records.landed(key);
+                if !land_without_writing(keys) {
+                    ok = false;
                 }
                 continue;
             }
             let Some(reply) = self.read_settings(id) else {
-                for key in keys {
-                    records.defer(key);
-                }
+                defer(keys);
                 ok = false;
                 continue;
             };
             match reply.get("state").and_then(Value::as_str) {
                 Some("ok") => {}
                 Some("absent" | "kept") => {
-                    for key in keys {
-                        records.landed(key);
+                    if !land_without_writing(keys) {
+                        ok = false;
                     }
                     continue;
                 }
                 _ => {
-                    for key in keys {
-                        records.defer(key);
-                    }
+                    defer(keys);
                     ok = false;
                     continue;
                 }
             }
             let mut removes: Vec<String> = Vec::new();
             let mut sets: Vec<(String, Value)> = Vec::new();
+            let mut skipped = false;
             for key in keys {
                 let Some((_, setting)) = parse_key(key) else {
+                    skipped = true;
                     continue;
                 };
                 match visible.get(key) {
                     None => removes.push(setting.to_owned()),
-                    Some(value) => {
-                        if let Some(v) = unwrap_setting(value) {
-                            sets.push((setting.to_owned(), v.clone()));
-                        }
-                    }
+                    Some(value) => match unwrap_setting(value) {
+                        Some(v) => sets.push((setting.to_owned(), v.clone())),
+                        None => skipped = true,
+                    },
                 }
             }
             let mut written = true;
@@ -532,14 +592,16 @@ impl Adapter for ExtensionSettingsAdapter {
                     },
                 }
             }
-            if written || accepted {
+            if written && !accepted && !skipped {
                 for key in keys {
                     records.landed(key);
                 }
-            } else {
-                for key in keys {
-                    records.defer(key);
+            } else if written || accepted {
+                if !land_without_writing(keys) {
+                    ok = false;
                 }
+            } else {
+                defer(keys);
                 ok = false;
             }
         }
@@ -642,6 +704,59 @@ mod tests {
     const E1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const E2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+    struct FlakyDirSync {
+        fail_dir_sync: std::sync::atomic::AtomicBool,
+        fail_all: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::store::durable::Durable for FlakyDirSync {
+        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+            crate::store::durable::RealFs.read(path)
+        }
+        fn list(&self, dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+            crate::store::durable::RealFs.list(dir)
+        }
+        fn exists(&self, path: &std::path::Path) -> bool {
+            crate::store::durable::RealFs.exists(path)
+        }
+        fn create_dir(&self, path: &std::path::Path) -> std::io::Result<()> {
+            crate::store::durable::RealFs.create_dir(path)
+        }
+        fn write_tmp(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+            if self.fail_all.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("write failed"));
+            }
+            crate::store::durable::RealFs.write_tmp(path, bytes)
+        }
+        fn fsync(&self, path: &std::path::Path) -> std::io::Result<()> {
+            crate::store::durable::RealFs.fsync(path)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            crate::store::durable::RealFs.rename(from, to)
+        }
+        fn fsync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+            if self
+                .fail_dir_sync
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(std::io::Error::other("dir sync failed"));
+            }
+            crate::store::durable::RealFs.fsync_dir(dir)
+        }
+        fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+            crate::store::durable::RealFs.remove(path)
+        }
+        fn remove_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
+            crate::store::durable::RealFs.remove_dir_all(path)
+        }
+        fn lock(&self, path: &std::path::Path) -> std::io::Result<Box<dyn Send + Sync>> {
+            crate::store::durable::RealFs.lock(path)
+        }
+        fn ubiquitous(&self, dir: &std::path::Path) -> bool {
+            crate::store::durable::RealFs.ubiquitous(dir)
+        }
+    }
+
     fn ext(id: &str, enabled: bool) -> Value {
         json!({
             "id": id,
@@ -662,6 +777,7 @@ mod tests {
         settings: BTreeMap<String, Map<String, Value>>,
         installed: BTreeMap<String, String>,
         read_state: BTreeMap<String, String>,
+        write_state: BTreeMap<String, String>,
         fail_write: HashSet<String>,
         writes: Vec<Value>,
     }
@@ -698,6 +814,9 @@ mod tests {
                     w.writes.push(args.clone());
                     if w.fail_write.contains(&id) {
                         return Some(json!({ "state": "failed" }));
+                    }
+                    if let Some(state) = w.write_state.get(&id) {
+                        return Some(json!({ "state": state }));
                     }
                     if !w.extensions.iter().any(|e| e["id"] == id.as_str()) {
                         return Some(json!({ "state": "absent" }));
@@ -772,6 +891,15 @@ mod tests {
                 if e["id"] == id {
                     e["enabled"] = json!(enabled);
                     e["userDisabled"] = json!(!enabled);
+                }
+            }
+        }
+
+        fn set_syncable(&self, id: &str, syncable: bool) {
+            let mut w = self.world.lock();
+            for e in w.extensions.iter_mut() {
+                if e["id"] == id {
+                    e["syncable"] = json!(syncable);
                 }
             }
         }
@@ -1261,6 +1389,91 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_that_lands_keys_without_writing_goes_back_through_reconcile() {
+        for mode in ["kept", "not_syncable", "write_kept"] {
+            let transport = MemoryTransport::default();
+            let a = mac("AAAA", vec![]);
+            let b = mac("BBBB", vec![]);
+            a.install(E1, "1000", true, json!({ "a": "1", "b": "1", "c": "1" }));
+            b.install(E1, "2000", true, json!({ "a": "1", "b": "1", "c": "1" }));
+            let (mut sa, mut sb) = pair_at(&transport, &a, &b, 1_000);
+            assert_eq!(a.marker(E1).as_deref(), Some("1000"));
+            assert_eq!(b.marker(E1).as_deref(), Some("2000"));
+            b.set_settings(E1, json!({ "a": "2", "b": "1", "d": "4" }));
+            cycle_at(&transport, &mut sb, "BBBB", &b, 2_000);
+            match mode {
+                "kept" => {
+                    a.world
+                        .lock()
+                        .read_state
+                        .insert(E1.to_owned(), "kept".to_owned());
+                }
+                "not_syncable" => a.set_syncable(E1, false),
+                _ => {
+                    a.world
+                        .lock()
+                        .write_state
+                        .insert(E1.to_owned(), "kept".to_owned());
+                }
+            }
+            cycle_at(&transport, &mut sa, "AAAA", &a, 2_001);
+            assert_eq!(a.marker(E1), None, "{mode}: the marker is dropped");
+            assert_eq!(
+                a.settings(E1),
+                json!({ "a": "1", "b": "1", "c": "1" }),
+                "{mode}"
+            );
+            assert_eq!(sa.base[&setting_key(E1, "a")], "{\"v\":\"2\"}", "{mode}");
+            assert_eq!(sa.base[&setting_key(E1, "d")], "{\"v\":\"4\"}", "{mode}");
+            assert!(!sa.base.contains_key(&setting_key(E1, "c")), "{mode}");
+            let ops = transport.all_ops().len();
+            a.world.lock().read_state.remove(E1);
+            a.world.lock().write_state.remove(E1);
+            a.set_syncable(E1, true);
+            for time in 3_000..3_008 {
+                cycle_at(&transport, &mut sa, "AAAA", &a, time);
+                cycle_at(&transport, &mut sb, "BBBB", &b, time + 1);
+            }
+            assert_eq!(a.marker(E1).as_deref(), Some("1000"), "{mode}");
+            assert_eq!(
+                a.settings(E1),
+                json!({ "a": "2", "b": "1", "c": "1", "d": "4" }),
+                "{mode}: the deleted setting survives on A as a local extra and comes back"
+            );
+            assert_eq!(
+                b.settings(E1),
+                json!({ "a": "2", "b": "1", "c": "1", "d": "4" }),
+                "{mode}"
+            );
+            assert_eq!(
+                transport.all_ops().len(),
+                ops + 1,
+                "{mode}: only the surviving local extra is published again"
+            );
+            assert_eq!(
+                transport.all_ops().last().unwrap(),
+                &(setting_key(E1, "c"), json!({ "v": "1" })),
+                "{mode}: the deleted setting comes back from A's local extra"
+            );
+            assert_eq!(
+                sa.records[&setting_key(E1, "a")].v,
+                json!({ "v": "2" }),
+                "{mode}"
+            );
+            assert_eq!(
+                sb.records[&setting_key(E1, "a")].v,
+                json!({ "v": "2" }),
+                "{mode}"
+            );
+            assert_eq!(
+                sb.records[&setting_key(E1, "c")].v,
+                json!({ "v": "1" }),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_matching_marker_with_a_good_read_allows_a_tombstone_or_a_first_publish() {
         let profile = ProfileId::default_profile();
         let key = setting_key(E1, "theme");
@@ -1353,6 +1566,83 @@ mod tests {
                             } else {
                                 assert!(ignored && !has_value, "{case}");
                             }
+                        }
+                    }
+                }
+            }
+        }
+        for installed in [false, true] {
+            for marker_matches in [false, true] {
+                for read_state in ["ok", "absent", "kept", "failed", "none"] {
+                    for write_state in ["ok", "absent", "kept", "failed", "none"] {
+                        let (cx, engine) = fake::context(BrowserState::default(), "AAAA");
+                        let world = Arc::new(Mutex::new(World::default()));
+                        {
+                            let mut w = world.lock();
+                            if installed {
+                                w.extensions.push(ext(E1, true));
+                                w.installed.insert(E1.to_owned(), "1000".to_owned());
+                                w.settings.insert(
+                                    E1.to_owned(),
+                                    json!({ "theme": "local" }).as_object().cloned().unwrap(),
+                                );
+                            }
+                            match read_state {
+                                "ok" => {}
+                                "none" => engine
+                                    .failing
+                                    .lock()
+                                    .push("ac_extension_settings_read".to_owned()),
+                                other => {
+                                    w.read_state.insert(E1.to_owned(), other.to_owned());
+                                }
+                            }
+                            if write_state != "ok" {
+                                w.write_state.insert(E1.to_owned(), write_state.to_owned());
+                            }
+                        }
+                        serve(&engine, world.clone());
+                        if marker_matches {
+                            let store = MarkerStore {
+                                loaded: true,
+                                in_memory: true,
+                                profiles: BTreeMap::from([(
+                                    String::new(),
+                                    BTreeMap::from([(E1.to_owned(), "1000".to_owned())]),
+                                )]),
+                                ..MarkerStore::default()
+                            };
+                            *cx.memory.lock().slot::<MarkerStore>(MARKERS_SLOT) = store;
+                        }
+                        let state = joined();
+                        let mut adapters = adapter(&cx, &profile);
+                        let visible = IndexMap::from([(key.clone(), json!({ "v": "new" }))]);
+                        let changed = IndexSet::from([key.clone()]);
+                        let records = ApplyRecords::new(&state, 10, 0, true, &|| false);
+                        let ok = adapters[0].apply(&visible, &changed, &records);
+                        let deferred = records.deferred_keys().contains(&key);
+                        let writes = world.lock().writes.len();
+                        let wrote = installed && read_state == "ok" && write_state == "ok";
+                        let marker_left = cx
+                            .memory
+                            .lock()
+                            .slot::<MarkerStore>(MARKERS_SLOT)
+                            .matches("", E1, Some("1000"));
+                        let case = format!(
+                            "installed={installed} marker={marker_matches} read={read_state} write={write_state}"
+                        );
+                        if deferred {
+                            assert!(!ok, "{case}");
+                            assert_eq!(marker_left, marker_matches, "{case}");
+                        } else if wrote {
+                            assert!(ok && writes > 0, "{case}");
+                            assert_eq!(marker_left, marker_matches, "{case}");
+                        } else {
+                            assert!(ok, "{case}");
+                            assert!(
+                                !marker_left,
+                                "keys landed without a write while the marker still matched: {case}"
+                            );
                         }
                     }
                 }
@@ -1466,62 +1756,11 @@ mod tests {
 
     #[test]
     fn a_visible_save_failure_retries_before_trusting_the_marker() {
-        use std::io;
-        use std::path::Path;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use crate::store::durable::{Durable, RealFs};
-
-        struct FlakyDirSync {
-            fail_dir_sync: AtomicBool,
-        }
-
-        impl Durable for FlakyDirSync {
-            fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-                RealFs.read(path)
-            }
-            fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-                RealFs.list(dir)
-            }
-            fn exists(&self, path: &Path) -> bool {
-                RealFs.exists(path)
-            }
-            fn create_dir(&self, path: &Path) -> io::Result<()> {
-                RealFs.create_dir(path)
-            }
-            fn write_tmp(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-                RealFs.write_tmp(path, bytes)
-            }
-            fn fsync(&self, path: &Path) -> io::Result<()> {
-                RealFs.fsync(path)
-            }
-            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealFs.rename(from, to)
-            }
-            fn fsync_dir(&self, dir: &Path) -> io::Result<()> {
-                if self.fail_dir_sync.load(Ordering::Relaxed) {
-                    return Err(io::Error::other("dir sync failed"));
-                }
-                RealFs.fsync_dir(dir)
-            }
-            fn remove(&self, path: &Path) -> io::Result<()> {
-                RealFs.remove(path)
-            }
-            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-                RealFs.remove_dir_all(path)
-            }
-            fn lock(&self, path: &Path) -> io::Result<Box<dyn Send + Sync>> {
-                RealFs.lock(path)
-            }
-            fn ubiquitous(&self, dir: &Path) -> bool {
-                RealFs.ubiquitous(dir)
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_DOC);
         let fs = FlakyDirSync {
-            fail_dir_sync: AtomicBool::new(true),
+            fail_dir_sync: std::sync::atomic::AtomicBool::new(true),
+            fail_all: std::sync::atomic::AtomicBool::new(false),
         };
         let mut store = MarkerStore::default();
         store.load(Some(path));
@@ -1529,7 +1768,8 @@ mod tests {
         assert!(store.needs_flush);
         assert!(!store.matches("p1", E1, Some("1000")));
         assert!(!store.adopt_with(&fs, "p1", E1, "1000"));
-        fs.fail_dir_sync.store(false, Ordering::Relaxed);
+        fs.fail_dir_sync
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(store.adopt_with(&fs, "p1", E1, "1000"));
         assert!(!store.needs_flush);
         assert!(store.matches("p1", E1, Some("1000")));
@@ -1548,5 +1788,84 @@ mod tests {
         let mut unloaded = MarkerStore::default();
         assert!(unloaded.is_unreadable());
         assert!(!unloaded.adopt_with(&fs, "p1", E1, "1000"));
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_dropped_durably_defers_the_keys() {
+        let transport = MemoryTransport::default();
+        let a = mac("AAAA", vec![]);
+        let b = mac("BBBB", vec![]);
+        a.install(E1, "1000", true, json!({ "theme": "dark" }));
+        b.install(E1, "2000", true, json!({ "theme": "dark" }));
+        let (mut sa, mut sb) = pair_at(&transport, &a, &b, 1_000);
+        assert_eq!(b.marker(E1).as_deref(), Some("2000"));
+        a.set_settings(E1, json!({ "theme": "light" }));
+        cycle_at(&transport, &mut sa, "AAAA", &a, 2_000);
+        let key = setting_key(E1, "theme");
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let path = blocker.join(SETTINGS_DOC);
+        let fs = FlakyDirSync {
+            fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_all: std::sync::atomic::AtomicBool::new(false),
+        };
+        {
+            let mut memory = b.cx.memory.lock();
+            let store = memory.slot::<MarkerStore>(MARKERS_SLOT);
+            store.loaded = true;
+            store.path = Some(path);
+            store.profiles.insert(
+                String::new(),
+                BTreeMap::from([(E1.to_owned(), "2000".to_owned())]),
+            );
+        }
+        b.world
+            .lock()
+            .read_state
+            .insert(E1.to_owned(), "kept".to_owned());
+        b.clear_writes();
+        let profile = ProfileId::default_profile();
+        let mut adapters = adapter(&b.cx, &profile);
+        let mut clock = Clock::with_clock("BBBB", None, Arc::new(|| 2_001));
+        for record in sb.records.values() {
+            clock.observe(&record.h);
+        }
+        let now = || 2_001;
+        sync_scope(SyncScopeArgs {
+            scope: "p:x",
+            state: &mut sb,
+            transport: &transport,
+            adapters: &mut adapters,
+            clock: &mut clock,
+            device: "BBBB",
+            now: &now,
+            options: ScopeOptions::default(),
+        })
+        .expect("the cycle runs");
+        assert!(b.writes().is_empty());
+        assert!(
+            sb.unapplied.contains(&key),
+            "the key is deferred, not landed"
+        );
+        assert_eq!(sb.base[&key], "{\"v\":\"dark\"}");
+        assert_eq!(b.marker(E1).as_deref(), Some("2000"));
+        let mut store = MarkerStore::default();
+        store.load(Some(dir.path().join(SETTINGS_DOC)));
+        assert!(store.adopt_with(&fs, "p1", E1, "1000"));
+        fs.fail_dir_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!store.forget_with(&fs, "p1", E1));
+        assert!(store.needs_flush);
+        assert!(!store.matches("p1", E1, Some("1000")));
+        fs.fail_dir_sync
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(store.forget_with(&fs, "p1", E1));
+        assert!(!store.matches("p1", E1, Some("1000")));
+        assert!(!store.needs_flush);
+        assert!(store.profiles.get("p1").is_none_or(|m| !m.contains_key(E1)));
+        assert!(store.forget_with(&fs, "p1", E1));
+        let mut unloaded = MarkerStore::default();
+        assert!(!unloaded.forget_with(&fs, "p1", E1));
     }
 }
